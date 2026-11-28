@@ -262,7 +262,8 @@ if has_secrets then
 			return nil
 		end
 
-		local faded = self:GetLayoutDB(frame).out_of_range_opacity
+		-- the engine's result skips the pipeline's clamping, so clamp here
+		local faded = math.max(self:GetLayoutDB(frame).out_of_range_opacity, frame.layout_db.opacity_min)
 		if not issecretvalue(alpha) and faded > alpha then
 			faded = alpha
 		end

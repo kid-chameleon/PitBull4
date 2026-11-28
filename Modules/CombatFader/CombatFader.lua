@@ -13,17 +13,25 @@ PitBull4_CombatFader:SetDefaults({
 	in_combat_opacity = 1,
 	out_of_combat_opacity = 0.25,
 	target_opacity = 0.75,
+	-- whether the target-selected and hurt states apply; one switched off is
+	-- skipped, so the next state in line decides the opacity
+	target_enabled = true,
+	hurt_enabled = true,
 })
 
-local state = 'out_of_combat'
+-- The player's situation, shared by every layout. Which opacity it maps to
+-- depends on the layout, since each one can switch states off: in combat
+-- comes first, then a target selected, then hurt, then out of combat.
+local in_combat = false
+local has_target = false
+local hurt = false
 
 -- Secret values (WoW: Forever): whether the player is missing health or power
--- cannot be decided here. The combat and target states still can be, and for
--- the rest the engine evaluates a step curve against the player's health, so
--- the power condition is dropped.
+-- cannot be decided here, so hurt stays nil and the engine evaluates a step
+-- curve against the player's health instead (see :GetSecretAlpha). The power
+-- condition is dropped.
 local has_secrets = PitBull4.has_secrets
 local issecretvalue = _G.issecretvalue or function() return false end
-local SECRET_STATE = "secret_health"
 
 local timerFrame = CreateFrame("Frame")
 timerFrame:Hide()
@@ -77,23 +85,23 @@ do
 end
 
 function PitBull4_CombatFader:RecalculateState()
-	if UnitAffectingCombat("player") then
-		state = "in_combat"
-	elseif UnitExists("target") then
-		state = "target"
-	elseif has_secrets then
-		state = SECRET_STATE
+	in_combat = not not UnitAffectingCombat("player")
+	has_target = not not UnitExists("target")
+	if has_secrets then
+		hurt = nil
 	elseif UnitHealth("player") < UnitHealthMax("player") then
-		state = "hurt"
+		hurt = true
 	else
 		local _, power_token = UnitPowerType("player")
 		local func = power_check[power_token]
-		if func and func() then
-			state = "hurt"
-		else
-			state = "out_of_combat"
-		end
+		hurt = not not (func and func())
 	end
+end
+
+-- Whether a layout's opacity is decided by the hurt state, the only one that
+-- may be unreadable.
+local function hurt_decides(layout_db)
+	return not in_combat and not (has_target and layout_db.target_enabled) and layout_db.hurt_enabled
 end
 
 function PitBull4_CombatFader:PLAYER_REGEN_ENABLED()
@@ -110,138 +118,140 @@ function PitBull4_CombatFader:UNIT_HEALTH(event, unit)
 end
 
 function PitBull4_CombatFader:GetOpacity(frame)
-	if state == SECRET_STATE then
-		return nil
-	end
-
 	local layout_db = self:GetLayoutDB(frame)
 
-	return layout_db[state .. "_opacity"]
+	if in_combat then
+		return layout_db.in_combat_opacity
+	elseif has_target and layout_db.target_enabled then
+		return layout_db.target_opacity
+	elseif layout_db.hurt_enabled then
+		if hurt == nil then
+			-- unreadable, :GetSecretAlpha decides
+			return nil
+		elseif hurt then
+			return layout_db.hurt_opacity
+		end
+	end
+	return layout_db.out_of_combat_opacity
 end
 
 if has_secrets then
 	local curve, curve_key
 
 	--- Return the opacity to use, letting the engine pick between the hurt and
-	-- out-of-combat opacities by the player's health. Only applies while
-	-- neither the combat nor the target state does.
+	-- out-of-combat opacities by the player's health. Only applies while the
+	-- hurt state is on and neither the combat nor the target state applies.
 	-- @param frame the unit frame
 	-- @param alpha the opacity the other faders agreed on
 	-- @return the opacity to use, which may be a secret
 	function PitBull4_CombatFader:GetSecretAlpha(frame, alpha)
-		if state ~= SECRET_STATE then
+		local layout_db = self:GetLayoutDB(frame)
+		if not hurt_decides(layout_db) then
 			return nil
 		end
 
-		local layout_db = self:GetLayoutDB(frame)
-		local hurt, full = layout_db.hurt_opacity, layout_db.out_of_combat_opacity
-		if not issecretvalue(alpha) then
-			if hurt > alpha then hurt = alpha end
-			if full > alpha then full = alpha end
+		-- the engine's result skips the pipeline's clamping, so clamp here,
+		-- and to the other faders' opacity, since the lowest one wins
+		local low, high = frame.layout_db.opacity_min, frame.layout_db.opacity_max
+		if not issecretvalue(alpha) and alpha < high then
+			high = alpha
 		end
+		local hurt_alpha = math.min(math.max(layout_db.hurt_opacity, low), high)
+		local full_alpha = math.min(math.max(layout_db.out_of_combat_opacity, low), high)
 
-		local key = ("%s,%s"):format(hurt, full)
+		local key = ("%s,%s"):format(hurt_alpha, full_alpha)
 		if key ~= curve_key then
 			curve_key = key
 			-- a step curve holds the hurt opacity for any missing health and
 			-- changes only at exactly full
 			curve = C_CurveUtil.CreateCurve()
 			curve:SetType(Enum.LuaCurveType.Step)
-			curve:AddPoint(0, hurt)
-			curve:AddPoint(1, full)
+			curve:AddPoint(0, hurt_alpha)
+			curve:AddPoint(1, full_alpha)
 		end
 		return UnitHealthPercent("player", true, curve)
 	end
 end
 
 PitBull4_CombatFader:SetLayoutOptionsFunction(function(self)
-	return 'hurt', {
-		type = 'range',
-		name = L["Hurt opacity"],
-		desc = L["The opacity to display if the player is missing health or mana."],
-		min = 0,
-		max = 1,
-		isPercent = true,
-		get = function(info)
-			local db = PitBull4.Options.GetLayoutDB(self)
+	local GetLayoutDB = PitBull4.Options.GetLayoutDB
 
-			return db.hurt_opacity
-		end,
-		set = function(info, value)
-			local db = PitBull4.Options.GetLayoutDB(self)
+	local function update()
+		PitBull4.Options.UpdateFrames()
+		PitBull4:RecheckAllOpacities()
+	end
 
-			db.hurt_opacity = value
+	local function opacity(key, order, name, desc, state_key)
+		return {
+			type = 'range',
+			name = name,
+			desc = desc,
+			order = order,
+			min = 0,
+			max = 1,
+			isPercent = true,
+			get = function(info)
+				return GetLayoutDB(self)[key]
+			end,
+			set = function(info, value)
+				GetLayoutDB(self)[key] = value
+				update()
+			end,
+			disabled = state_key and function(info)
+				return not GetLayoutDB(self)[state_key]
+			end or nil,
+			step = 0.01,
+			bigStep = 0.05,
+		}
+	end
 
-			PitBull4.Options.UpdateFrames()
-			PitBull4:RecheckAllOpacities()
-		end,
-		step = 0.01,
-		bigStep = 0.05,
-	}, 'in_combat', {
-		type = 'range',
-		name = L["In-combat opacity"],
-		desc = L["The opacity to display if the player is in combat."],
-		min = 0,
-		max = 1,
-		isPercent = true,
-		get = function(info)
-			local db = PitBull4.Options.GetLayoutDB(self)
+	local function state(key, order, name, desc)
+		return {
+			type = 'toggle',
+			name = name,
+			desc = desc,
+			order = order,
+			get = function(info)
+				return GetLayoutDB(self)[key]
+			end,
+			set = function(info, value)
+				GetLayoutDB(self)[key] = value
+				update()
+			end,
+		}
+	end
 
-			return db.in_combat_opacity
-		end,
-		set = function(info, value)
-			local db = PitBull4.Options.GetLayoutDB(self)
+	-- ends a row, so each state's switch and opacity share a line
+	local function line_break(order)
+		return {
+			type = 'description',
+			name = '',
+			order = order,
+		}
+	end
 
-			db.in_combat_opacity = value
-
-			PitBull4.Options.UpdateFrames()
-			PitBull4:RecheckAllOpacities()
-		end,
-		step = 0.01,
-		bigStep = 0.05,
-	}, 'out_of_combat', {
-		type = 'range',
-		name = L["Out-of-combat opacity"],
-		desc = L["The opacity to display if the player is out of combat."],
-		min = 0,
-		max = 1,
-		isPercent = true,
-		get = function(info)
-			local db = PitBull4.Options.GetLayoutDB(self)
-
-			return db.out_of_combat_opacity
-		end,
-		set = function(info, value)
-			local db = PitBull4.Options.GetLayoutDB(self)
-
-			db.out_of_combat_opacity = value
-
-			PitBull4.Options.UpdateFrames()
-			PitBull4:RecheckAllOpacities()
-		end,
-		step = 0.01,
-		bigStep = 0.05,
-	}, 'target', {
-		type = 'range',
-		name = L["Target-selected opacity"],
-		desc = L["The opacity to display if the player is selecting a target."],
-		min = 0,
-		max = 1,
-		isPercent = true,
-		get = function(info)
-			local db = PitBull4.Options.GetLayoutDB(self)
-
-			return db.target_opacity
-		end,
-		set = function(info, value)
-			local db = PitBull4.Options.GetLayoutDB(self)
-
-			db.target_opacity = value
-
-			PitBull4.Options.UpdateFrames()
-			PitBull4:RecheckAllOpacities()
-		end,
-		step = 0.01,
-		bigStep = 0.05,
-	}
+	return 'in_combat', opacity('in_combat_opacity', 11,
+		L["In-combat opacity"],
+		L["The opacity to display if the player is in combat."]
+	), 'break_in_combat', line_break(12),
+	'target_enabled', state('target_enabled', 13,
+		L["Target selected"],
+		L["Use the target-selected opacity."]
+	), 'target', opacity('target_opacity', 14,
+		L["Target-selected opacity"],
+		L["The opacity to display if the player is selecting a target."],
+		'target_enabled'
+	), 'break_target', line_break(15),
+	'hurt_enabled', state('hurt_enabled', 16,
+		L["Hurt"],
+		L["Use the hurt opacity."]
+	), 'hurt', opacity('hurt_opacity', 17,
+		L["Hurt opacity"],
+		L["The opacity to display if the player is missing health or mana."],
+		'hurt_enabled'
+	), 'break_hurt', line_break(18),
+	'out_of_combat', opacity('out_of_combat_opacity', 19,
+		L["Out-of-combat opacity"],
+		L["The opacity to display if the player is out of combat."]
+	)
 end)
