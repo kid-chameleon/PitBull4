@@ -52,6 +52,10 @@ local tags = {}
 local modifiers = {}
 -- errors already reported, so a broken text does not spam
 local reported = {}
+-- font_string -> seconds until its next timed redraw
+local to_update = {}
+-- the font string being rendered, for tags that ask to be redrawn
+local rendering
 
 PitBull4_TagTexts.tags = tags
 PitBull4_TagTexts.modifiers = modifiers
@@ -230,11 +234,58 @@ local function update_text(font_string)
 		return
 	end
 
+	rendering = font_string
 	local ok, err = pcall(render, font_string, unit, frame, font_string.compiled)
+	rendering = nil
 	if not ok then
 		report(font_string.db.code .. "\1render", ("PitBull4_TagTexts:%s:%s caused the following error:\n%s"):format(frame.layout, name, tostring(err)))
 		font_string:SetText("{err}")
 	end
+end
+
+-----------------------------------------------------------------------------
+-- Timed redraws
+-----------------------------------------------------------------------------
+
+-- Countdowns have no event per tick, so their tag asks for the text being
+-- rendered to be drawn again. The request lasts one draw: a tag that stops
+-- asking (the countdown ended) stops the redraws.
+local timer_frame = CreateFrame("Frame")
+timer_frame:Hide()
+-- drawn after the walk, since a draw may schedule itself again
+local due = {}
+timer_frame:SetScript("OnUpdate", function(self, elapsed)
+	for font_string, time in pairs(to_update) do
+		time = time - elapsed
+		if time <= 0 then
+			due[#due + 1] = font_string
+		end
+		to_update[font_string] = time
+	end
+	for i = 1, #due do
+		local font_string = due[i]
+		due[i] = nil
+		to_update[font_string] = nil
+		update_text(font_string)
+	end
+	if not next(to_update) then
+		self:Hide()
+	end
+end)
+
+--- Draw the text being rendered again after a delay. Only meaningful from
+-- inside a tag function.
+-- @param seconds the delay
+function PitBull4_TagTexts:UpdateIn(seconds)
+	local font_string = rendering
+	if not font_string then
+		return
+	end
+	local current = to_update[font_string]
+	if not current or current > seconds then
+		to_update[font_string] = seconds
+	end
+	timer_frame:Show()
 end
 
 -----------------------------------------------------------------------------
@@ -322,6 +373,7 @@ function PitBull4_TagTexts:RemoveFontString(font_string)
 			event_cache[event] = nil
 		end
 	end
+	to_update[font_string] = nil
 	font_string.frame = nil
 	font_string.tagtexts_name = nil
 	font_string.compiled = nil
@@ -388,6 +440,9 @@ local PROVIDED_CODES = {
 	[L["Reputation"]] = {
 		[L["Standard"]] = "[rep]",
 	},
+	[L["PVPTimer"]] = {
+		[L["Standard"]] = "[pvptimer:red]",
+	},
 }
 PitBull4_TagTexts.PROVIDED_CODES = PROVIDED_CODES
 
@@ -447,6 +502,10 @@ function PitBull4_TagTexts:OnNewLayout(layout)
 			code = PROVIDED_CODES[L["Druid mana"]][L["Absolute"]],
 			attach_to = "AltManaBar",
 			location = "center",
+		},
+		["Tag:" .. L["PVPTimer"]] = {
+			code = PROVIDED_CODES[L["PVPTimer"]][L["Standard"]],
+			location = "out_right_top",
 		},
 	} do
 		local text_db = elements[name]

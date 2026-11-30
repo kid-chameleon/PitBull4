@@ -1241,6 +1241,7 @@ L["Elite, Rare, Boss, ... or nothing"] = true
 L["AFK when the unit is away"] = true
 L["DND when the unit does not want to be disturbed"] = true
 L["AFK or DND"] = true
+L["countdown until the player's PvP flag drops"] = true
 L["threat percentage against the target"] = true
 L["experience as current/maximum (percent) and rested"] = true
 L["watched reputation as current/maximum (percent)"] = true

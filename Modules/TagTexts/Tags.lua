@@ -465,6 +465,26 @@ PitBull4_TagTexts:RegisterTag("castname", CAST_EVENTS, function(unit)
 end, L["the spell being cast"])
 
 -----------------------------------------------------------------------------
+-- PvP
+-----------------------------------------------------------------------------
+
+-- The countdown to the player's PvP flag dropping. It is plain on every
+-- client (Blizzard's player frame does arithmetic on it), but only its start
+-- and stop raise an event, so the text redraws itself while it runs. The
+-- unit token is compared rather than UnitIsUnit, which can return a secret.
+PitBull4_TagTexts:RegisterTag("pvptimer", { PVP_TIMER_UPDATE = "unit", PLAYER_FLAGS_CHANGED = "unit" }, function(unit)
+	if unit ~= "player" or not IsPVPTimerRunning() then
+		return nil
+	end
+	PitBull4_TagTexts:UpdateIn(0.25)
+	local seconds = math.floor(GetPVPTimer() / 1000)
+	if seconds < 0 then
+		seconds = 0
+	end
+	return format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end, L["countdown until the player's PvP flag drops"])
+
+-----------------------------------------------------------------------------
 -- Threat, experience, reputation
 -----------------------------------------------------------------------------
 
